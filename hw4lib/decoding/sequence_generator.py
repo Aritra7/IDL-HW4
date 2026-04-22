@@ -216,7 +216,92 @@ class SequenceGenerator:
             raise ValueError("max_length must be >= input sequence length")
         
         # TODO: Implement beam search
-        raise NotImplementedError # Remove once implemented
+        batch_size = x.size(0)
+        vocab_size = self.tokenizer.vocab_size
+ 
+        # Initialize scores and finished flags
+        scores = torch.zeros(batch_size, beam_width, device=x.device)
+        finished = torch.zeros(batch_size, beam_width, dtype=torch.bool, device=x.device)
+ 
+        # Compute initial logits and probabilities
+        logits = self.score_fn(x)  # (batch_size, vocab_size)
+        logits = self._apply_repeat_penalty(logits, x, repeat_penalty)
+        logits = logits / temperature
+        log_probs = torch.log_softmax(logits, dim=-1)
+ 
+        # Select top beam_width tokens
+        top_scores, top_indices = torch.topk(log_probs, beam_width, dim=-1)  # (batch_size, beam_width)
+        scores = top_scores
+ 
+        # Expand x along beam dimension: (batch_size, seq_len) -> (batch_size, beam_width, seq_len)
+        x = x.unsqueeze(1).expand(-1, beam_width, -1)  # (batch_size, beam_width, seq_len)
+        x = torch.cat([x, top_indices.unsqueeze(-1)], dim=-1)
+ 
+        # Update finished flags
+        finished = finished | (top_indices == self.tokenizer.eos_id)
+ 
+        for t in range(1, self.max_length - x.size(-1) + 1):
+            if finished.all():
+                break
+ 
+            # Compute logits for each beam
+            next_token_scores = []
+            for beam_idx in range(beam_width):
+                beam_seqs = x[:, beam_idx, :]  # (batch_size, seq_len)
+                beam_logits = self.score_fn(beam_seqs)  # (batch_size, vocab_size)
+                next_token_scores.append(beam_logits)
+ 
+            # (batch_size, beam_width, vocab_size)
+            next_token_scores = torch.stack(next_token_scores, dim=1)
+ 
+            # Process logits
+            next_token_scores = self._apply_repeat_penalty(next_token_scores, x, repeat_penalty)
+            next_token_scores = next_token_scores / temperature
+            next_token_scores = torch.log_softmax(next_token_scores, dim=-1)
+ 
+            # For finished beams, set all scores to -inf except pad token
+            # This ensures finished beams don't expand further
+            for batch_idx in range(batch_size):
+                for beam_idx in range(beam_width):
+                    if finished[batch_idx, beam_idx]:
+                        next_token_scores[batch_idx, beam_idx, :] = float('-inf')
+                        next_token_scores[batch_idx, beam_idx, self.tokenizer.eos_id] = 0.0
+ 
+            # Compute cumulative scores: (batch_size, beam_width, vocab_size)
+            cum_scores = scores.unsqueeze(-1) + next_token_scores
+ 
+            # Flatten for beam selection: (batch_size, beam_width * vocab_size)
+            cum_scores_flat = cum_scores.view(batch_size, -1)
+ 
+            # Select top beam_width candidates
+            top_scores, top_indices_flat = torch.topk(cum_scores_flat, beam_width, dim=-1)  # (batch_size, beam_width)
+            scores = top_scores
+ 
+            # Re-map to get beam indices and token ids
+            beam_indices = top_indices_flat // vocab_size  # (batch_size, beam_width)
+            next_tokens = top_indices_flat % vocab_size    # (batch_size, beam_width)
+ 
+            # Reorder x based on beam_indices
+            # Gather the right beam sequences for each batch
+            beam_indices_expanded = beam_indices.unsqueeze(-1).expand(-1, -1, x.size(-1))  # (batch_size, beam_width, seq_len)
+            x = torch.gather(x, 1, beam_indices_expanded)
+ 
+            # Reorder finished flags
+            finished = torch.gather(finished, 1, beam_indices)
+ 
+            # Update finished flags
+            finished = finished | (next_tokens == self.tokenizer.eos_id)
+ 
+            # Append next tokens: (batch_size, beam_width, seq_len+1)
+            x = torch.cat([x, next_tokens.unsqueeze(-1)], dim=-1)
+ 
+        # Sort sequences in descending order of scores
+        sorted_scores, sorted_indices = torch.sort(scores, dim=-1, descending=True)
+        sorted_indices_expanded = sorted_indices.unsqueeze(-1).expand(-1, -1, x.size(-1))
+        x = torch.gather(x, 1, sorted_indices_expanded)
+        scores = sorted_scores
+ 
+        return x, scores
 
     def generate_sample(
             self,
